@@ -1,0 +1,264 @@
+
+from flask import Flask, render_template_string, request
+import json, os, requests
+
+SETTINGS_FILE = "settings.json"
+TG_CFG_FILE = "telegram_config.json"
+
+DEFAULTS = {
+    "ticker": "XRP",
+    "direccion": "LONG",
+    "apalancamiento": 7.0,
+    "capital": 900.0,
+    "riesgo_pct": 3.0,
+    "e1": 2.82,
+    "e2": 2.79,
+    "e3": 2.75,
+    "sl": 2.70,
+    "tp": 3.00
+}
+
+TG_TEMPLATE = {
+    "TELEGRAM_BOT_TOKEN": "PON_AQUI_TU_TOKEN_DE_BOTFATHER",
+    "TELEGRAM_CHAT_ID": "PON_AQUI_TU_CHAT_ID"
+}
+
+def ensure_tg_config():
+    if not os.path.exists(TG_CFG_FILE):
+        with open(TG_CFG_FILE, "w", encoding="utf-8") as f:
+            json.dump(TG_TEMPLATE, f, indent=2, ensure_ascii=False)
+
+def load_tg_config():
+    ensure_tg_config()
+    try:
+        with open(TG_CFG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return TG_TEMPLATE.copy()
+
+def load_settings():
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return {**DEFAULTS, **data}
+        except Exception:
+            return DEFAULTS.copy()
+    return DEFAULTS.copy()
+
+def save_settings(values: dict):
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(values, f, indent=2, ensure_ascii=False)
+        return True
+    except Exception:
+        return False
+
+def precio_medio(e1,e2,e3, w=(0.10,0.30,0.60)):
+    return e1*w[0] + e2*w[1] + e3*w[2]
+
+def calcular(capital_total, riesgo_pct, direccion, e1, e2, e3, sl, tp, apalancamiento, ticker):
+    riesgo_total = capital_total * (riesgo_pct/100)
+    a1, a2, a3 = riesgo_total*0.10, riesgo_total*0.30, riesgo_total*0.60
+    pmed = precio_medio(e1,e2,e3)
+
+    if direccion.upper()=="LONG":
+        dist_sl = max(pmed - sl, 0.0)
+        dist_tp = max(tp - pmed, 0.0)
+    else:
+        dist_sl = max(sl - pmed, 0.0)
+        dist_tp = max(pmed - tp, 0.0)
+
+    q1 = (a1*apalancamiento)/e1 if e1>0 else 0.0
+    q2 = (a2*apalancamiento)/e2 if e2>0 else 0.0
+    q3 = (a3*apalancamiento)/e3 if e3>0 else 0.0
+
+    posicion_nocional = (a1+a2+a3)*apalancamiento
+    margen_total = (a1+a2+a3)
+    rr = (dist_tp/dist_sl) if dist_sl>0 else 0.0
+
+    return {
+        "ticker": ticker.upper(),
+        "direccion": direccion.upper(),
+        "apalancamiento": apalancamiento,
+        "capital_total": capital_total,
+        "riesgo_pct": riesgo_pct,
+        "riesgo_total": riesgo_total,
+        "e1": e1, "e2": e2, "e3": e3,
+        "sl": sl, "tp": tp,
+        "pmed": pmed,
+        "dist_sl": dist_sl, "dist_tp": dist_tp,
+        "a1": a1, "a2": a2, "a3": a3,
+        "q1": q1, "q2": q2, "q3": q3,
+        "margen_total": margen_total, "posicion_nocional": posicion_nocional,
+        "rr": rr
+    }
+
+def fmt(n: float, dec: int=6) -> str:
+    return f"{n:,.{dec}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+def render_md(res: dict) -> str:
+    t = res["ticker"]; dirn = res["direccion"]; L = res["apalancamiento"]
+    cap = res["capital_total"]; rp = res["riesgo_pct"]; rtot = res["riesgo_total"]
+    e1,e2,e3,sl,tp = res["e1"],res["e2"],res["e3"],res["sl"],res["tp"]
+    pmed = res["pmed"]; dsl = res["dist_sl"]; dtp = res["dist_tp"]
+    a1,a2,a3 = res["a1"],res["a2"],res["a3"]; q1,q2,q3 = res["q1"],res["q2"],res["q3"]
+    mar = res["margen_total"]; noc = res["posicion_nocional"]; rr = res["rr"]
+
+    return (
+        f"<b>{t}</b> — <b>{dirn}</b> (x{L:g})\n"
+        f"💰 Capital: {fmt(cap,2)} USDT  |  ⚠️ Riesgo: {fmt(rp,2)}% = <b>{fmt(rtot,2)} USDT</b>\n\n"
+        f"Entradas: {e1}, {e2}, {e3}  |  SL: {sl}  |  TP: {tp}\n"
+        f"Precio medio: <b>{fmt(pmed,6)}</b>\n"
+        f"Distancia SL: {fmt(dsl,6)}  |  Distancia TP: {fmt(dtp,6)}\n"
+        f"R/R: <b>{fmt(rr,2)} R</b>\n\n"
+        f"<b>Asignación (margen) y tamaños</b>\n"
+        f"• 10% del 3%: {fmt(a1,4)} USDT  →  {fmt(q1,6)} {t}\n"
+        f"• 30% del 3%: {fmt(a2,4)} USDT  →  {fmt(q2,6)} {t}\n"
+        f"• 60% del 3%: {fmt(a3,4)} USDT  →  {fmt(q3,6)} {t}\n\n"
+        f"Margen (3%): {fmt(mar,4)} USDT  |  Nocional: {fmt(noc,4)} USDT"
+    )
+
+HTML = """
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scalping Calculator — Flask + Telegram</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; margin: 20px; }
+    h2 { margin-top: 0; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    label { font-size: 12px; color: #555; display:block; }
+    input, select, button { width: 100%; padding: 10px; font-size: 14px; }
+    .card { border: 1px solid #eee; border-radius: 12px; padding: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.04); }
+    table { border-collapse: collapse; width: 100%; margin-top: 8px; }
+    th, td { border: 1px solid #eee; padding: 8px; text-align: right; }
+    th { background: #fafafa; text-align: left; }
+    .actions { display:flex; gap:10px; flex-wrap: wrap; }
+    .footer { color:#777; font-size:12px; margin-top:10px; }
+  </style>
+</head>
+<body>
+  <h2>📊 Scalping Calculator — Flask + Telegram</h2>
+  <form method="post" class="card">
+    <div class="grid">
+      <div><label>Ticker</label><input name="ticker" value="{{ st.ticker }}"></div>
+      <div><label>Dirección</label>
+        <select name="direccion">
+          <option value="LONG" {% if st.direccion=='LONG' %}selected{% endif %}>LONG</option>
+          <option value="SHORT" {% if st.direccion=='SHORT' %}selected{% endif %}>SHORT</option>
+        </select>
+      </div>
+      <div><label>Apalancamiento (x)</label><input name="apalancamiento" type="number" step="any" value="{{ st.apalancamiento }}"></div>
+      <div><label>Capital total (USDT)</label><input name="capital" type="number" step="any" value="{{ st.capital }}"></div>
+      <div><label>Riesgo %</label><input name="riesgo_pct" type="number" step="any" value="{{ st.riesgo_pct }}"></div>
+      <div><label>Entrada 1</label><input name="e1" type="number" step="any" value="{{ st.e1 }}"></div>
+      <div><label>Entrada 2</label><input name="e2" type="number" step="any" value="{{ st.e2 }}"></div>
+      <div><label>Entrada 3</label><input name="e3" type="number" step="any" value="{{ st.e3 }}"></div>
+      <div><label>Stop Loss</label><input name="sl" type="number" step="any" value="{{ st.sl }}"></div>
+      <div><label>Take Profit</label><input name="tp" type="number" step="any" value="{{ st.tp }}"></div>
+    </div>
+    <div class="actions" style="margin-top:12px">
+      <button type="submit" name="accion" value="calc">Calcular</button>
+      <button type="submit" name="accion" value="save">Guardar ajustes</button>
+      <button type="submit" name="accion" value="tg">Enviar a Telegram</button>
+    </div>
+    {% if status %}
+      <div class="footer">{{ status }}</div>
+    {% endif %}
+  </form>
+
+  {% if res %}
+  <div class="card">
+    <h3>{{ res.ticker }} — {{ res.direccion }} (x{{ '%.0f'|format(res.apalancamiento) }})</h3>
+    <p><b>Capital:</b> {{ '%.2f'|format(res.capital_total) }} USDT &nbsp; | &nbsp;
+       <b>Riesgo:</b> {{ '%.2f'|format(res.riesgo_pct) }}% = <b>{{ '%.2f'|format(res.riesgo_total) }} USDT</b></p>
+    <p><b>Entradas:</b> {{ res.e1 }}, {{ res.e2 }}, {{ res.e3 }} &nbsp; | &nbsp;
+       <b>SL:</b> {{ res.sl }} &nbsp; <b>TP:</b> {{ res.tp }}</p>
+    <p><b>Precio medio:</b> {{ '%.6f'|format(res.pmed) }} &nbsp; | &nbsp;
+       <b>Distancia SL:</b> {{ '%.6f'|format(res.dist_sl) }} &nbsp; <b>Distancia TP:</b> {{ '%.6f'|format(res.dist_tp) }}</p>
+    <p><b>R/R:</b> {{ '%.2f'|format(res.rr) }} R</p>
+
+    <h4>Asignación (margen) y tamaños</h4>
+    <table>
+      <tr><th>Tramo</th><th>% del 3%</th><th>USDT</th><th>Cantidad ({{ res.ticker }})</th></tr>
+      <tr><td>Entrada 1</td><td>10%</td><td>{{ '%.4f'|format(res.a1) }}</td><td>{{ '%.6f'|format(res.q1) }}</td></tr>
+      <tr><td>Entrada 2</td><td>30%</td><td>{{ '%.4f'|format(res.a2) }}</td><td>{{ '%.6f'|format(res.q2) }}</td></tr>
+      <tr><td>Entrada 3</td><td>60%</td><td>{{ '%.4f'|format(res.a3) }}</td><td>{{ '%.6f'|format(res.q3) }}</td></tr>
+    </table>
+    <p><b>Margen usado (3%):</b> {{ '%.4f'|format(res.margen_total) }} USDT &nbsp; | &nbsp;
+       <b>Nocional total:</b> {{ '%.4f'|format(res.posicion_nocional) }} USDT</p>
+    <p class="footer">Tip: TP parciales 33/33/34% en 0.382 / 0.5 / 0.618 Fibo.</p>
+  </div>
+  {% endif %}
+</body>
+</html>
+"""
+
+from flask import Flask
+
+app = Flask(__name__)
+
+def send_to_telegram(html_msg: str) -> str:
+    cfg = load_tg_config()
+    token = cfg.get("TELEGRAM_BOT_TOKEN","").strip()
+    chat_id = cfg.get("TELEGRAM_CHAT_ID","").strip()
+    if not token or not chat_id:
+        return "⚠️ Configura telegram_config.json (TOKEN y CHAT_ID)."
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    try:
+        r = requests.post(url, data={"chat_id": chat_id, "text": html_msg, "parse_mode": "HTML"}, timeout=10)
+        if r.status_code == 200:
+            return "✅ Enviado a Telegram."
+        return f"⚠️ Error enviando a Telegram: {r.text}"
+    except Exception as e:
+        return f"⚠️ Error de red: {e}"
+
+@app.route("/", methods=["GET", "POST"])
+def index():
+    st = load_settings()
+    status = None
+    res = None
+    if request.method == "POST":
+        st = {
+            "ticker": request.form.get("ticker","XRP"),
+            "direccion": request.form.get("direccion","LONG"),
+            "apalancamiento": float(request.form.get("apalancamiento", st["apalancamiento"])),
+            "capital": float(request.form.get("capital", st["capital"])),
+            "riesgo_pct": float(request.form.get("riesgo_pct", st["riesgo_pct"])),
+            "e1": float(request.form.get("e1", st["e1"])),
+            "e2": float(request.form.get("e2", st["e2"])),
+            "e3": float(request.form.get("e3", st["e3"])),
+            "sl": float(request.form.get("sl", st["sl"])),
+            "tp": float(request.form.get("tp", st["tp"])),
+        }
+        accion = request.form.get("accion","calc")
+        res = calcular(
+            st["capital"], st["riesgo_pct"], st["direccion"],
+            st["e1"], st["e2"], st["e3"], st["sl"], st["tp"],
+            st["apalancamiento"], st["ticker"]
+        )
+        if accion == "save":
+            status = "✅ Ajustes guardados." if save_settings(st) else "⚠️ No se pudieron guardar los ajustes."
+        elif accion == "tg":
+            html_msg = render_md(res)
+            status = send_to_telegram(html_msg)
+
+    class Obj: pass
+    st_obj = Obj(); [setattr(st_obj,k,v) for k,v in st.items()]
+    res_obj = None
+    if res:
+        res_obj = Obj(); [setattr(res_obj,k,v) for k,v in res.items()]
+    return render_template_string(HTML, st=st_obj, res=res_obj, status=status)
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=7860, debug=False)
+
+{
+  "TELEGRAM_BOT_TOKEN": "PON_AQUI_TU_TOKEN_DE_BOTFATHER",
+  "TELEGRAM_CHAT_ID": "PON_AQUI_TU_CHAT_ID"
+}
+Flask==3.0.3
+requests==2.32.3
